@@ -21,6 +21,10 @@ packages:
   GRDB:
     url: https://github.com/groue/GRDB.swift
     exactVersion: "7.10.0"
+  # The shared "More Apps" settings tab (the author's other apps, with in-place install).
+  MoreAppsKit:
+    url: https://github.com/XueshiQiao/MoreAppsKit
+    from: "2.0.0"
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
     from: 2.9.0
@@ -72,8 +76,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: me.xueshi.ccswitcher
         CODE_SIGN_ENTITLEMENTS: CCSwitcher/Resources/CCSwitcher.entitlements
         PRODUCT_NAME: CCSwitcher
-        MARKETING_VERSION: "2.1.4"
-        CURRENT_PROJECT_VERSION: "72"
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "74"
         COMBINE_HIDPI_IMAGES: true
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
@@ -89,6 +93,7 @@ targets:
       - package: Sparkle
       - package: GRDB
       - package: Aptabase
+      - package: MoreAppsKit
 
   CCSwitcherWidgetExtension:
     type: extensionkit-extension
@@ -109,8 +114,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: me.xueshi.ccswitcher.widget
         CODE_SIGN_ENTITLEMENTS: CCSwitcherWidget/Resources/CCSwitcherWidget.entitlements
         PRODUCT_NAME: CCSwitcherWidgetExtension
-        MARKETING_VERSION: "2.1.4"
-        CURRENT_PROJECT_VERSION: "72"
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "74"
         SWIFT_VERSION: "6.0"
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         CODE_SIGN_STYLE: Automatic
