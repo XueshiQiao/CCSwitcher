@@ -109,6 +109,7 @@
 "Could not capture credentials" = "Anmeldedaten konnten nicht erfasst werden";
 "No stored credentials for %@. Use re-authenticate to fix." = "Keine gespeicherten Anmeldedaten für %@. Verwenden Sie Erneut authentifizieren zur Behebung.";
 "The stored credentials for %@ are empty. Use re-authenticate to sign in again." = "Die gespeicherten Anmeldedaten für %@ sind leer. Authentifizieren Sie sich erneut, um sich wieder anzumelden.";
+"The sign-in for %@ has expired. Use re-authenticate to sign in again." = "Die Anmeldung für %@ ist abgelaufen. Authentifizieren Sie sich erneut, um sich wieder anzumelden.";
 "Logged in as %@, but expected %@. Credentials not updated." = "Angemeldet als %1$@, aber %2$@ erwartet. Anmeldedaten nicht aktualisiert.";
 "Logged in to organization %@, but expected %@. Credentials not updated." = "Angemeldet bei der Organisation %1$@, erwartet war aber %2$@. Die Anmeldedaten wurden nicht aktualisiert.";
 "Claude CLI is authenticating via %@ instead of a stored claude.ai login, so it reports no account. Unset ANTHROPIC_AUTH_TOKEN / CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_PROFILE and remove any apiKeyHelper, then try again." = "Die Claude CLI authentifiziert sich über %@ statt über eine gespeicherte claude.ai-Anmeldung und meldet daher kein Konto. Heben Sie ANTHROPIC_AUTH_TOKEN / CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_PROFILE auf, entfernen Sie einen etwaigen apiKeyHelper und versuchen Sie es erneut.";

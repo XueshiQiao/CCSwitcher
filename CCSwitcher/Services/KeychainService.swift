@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -31,6 +32,82 @@ struct AccountBackup: Codable {
         let accessToken = oauth["accessToken"] as? String ?? ""
         let refreshToken = oauth["refreshToken"] as? String ?? ""
         return !accessToken.isEmpty || !refreshToken.isEmpty
+    }
+
+    /// The `claudeAiOauth` block of the stored token, or nil.
+    private var oauthBlock: [String: Any]? {
+        guard let data = token.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return root["claudeAiOauth"] as? [String: Any]
+    }
+
+    /// The stored refresh token, or nil when there is none (or it is empty).
+    var refreshToken: String? {
+        guard let token = oauthBlock?["refreshToken"] as? String, !token.isEmpty else { return nil }
+        return token
+    }
+
+    /// When this login ends for good: the expiry of the refresh token itself
+    /// (`refreshTokenExpiresAt`, epoch milliseconds), not of the access token.
+    ///
+    /// The access token (`expiresAt`) lasts a few hours and is renewed with the
+    /// refresh token without anyone noticing. This one cannot be renewed: the
+    /// CLI (verified against claude 2.1.332) takes `min(old, new)` on every
+    /// refresh and only resets it on a new sign-in, treats a login whose
+    /// refresh token is past this time as unusable, and warns three days ahead.
+    /// So once it has passed, every refresh fails with `invalid_grant` and only
+    /// re-authentication helps.
+    ///
+    /// nil when the field is missing (older logins) or not a positive number,
+    /// and — like the CLI's own expiry warning — when the access token claims
+    /// to outlive it by more than three days, which means the field is stale.
+    var loginEndsAt: Date? {
+        guard let oauth = oauthBlock,
+              let value = (oauth["refreshTokenExpiresAt"] as? NSNumber)?.doubleValue,
+              value.isFinite, value > 0
+        else { return nil }
+        if let accessExpiry = (oauth["expiresAt"] as? NSNumber)?.doubleValue,
+           accessExpiry > value + 3 * 86_400_000 {
+            return nil
+        }
+        return Date(timeIntervalSince1970: value / 1000)
+    }
+
+    /// Why this backup must not be written into the live keychain item, or nil
+    /// when it may.
+    enum SwitchBlocker: Equatable {
+        /// Both OAuth secrets are empty (see `hasUsableCredentials`).
+        case noSecret
+        /// The refresh token is past `loginEndsAt`.
+        case loginEnded
+        /// The token endpoint already answered `invalid_grant` for exactly this
+        /// refresh token (its fingerprint is in `deadRefreshTokens`).
+        case refreshRejected
+    }
+
+    /// Whether this backup can still sign anyone in. Writing a dead login into
+    /// the live keychain item reports a successful switch (`claude auth status`
+    /// reads only local state), after which the CLI's own refresh fails, it
+    /// clears the stored login, and the session is signed out.
+    ///
+    /// An expired ACCESS token is not a reason to block: the CLI renews it
+    /// with the refresh token right after the switch.
+    func switchBlocker(deadRefreshTokens: Set<String>, now: Date = Date()) -> SwitchBlocker? {
+        guard hasUsableCredentials else { return .noSecret }
+        if let end = loginEndsAt, end <= now { return .loginEnded }
+        if let refreshToken, deadRefreshTokens.contains(Self.fingerprint(ofRefreshToken: refreshToken)) {
+            return .refreshRejected
+        }
+        return nil
+    }
+
+    /// SHA-256 of a refresh token, so a rejected one can be remembered without
+    /// keeping the secret itself in memory. A refresh token the endpoint has
+    /// rejected stays dead, and a new sign-in always brings a different one,
+    /// so the remembered set never needs clearing.
+    static func fingerprint(ofRefreshToken refreshToken: String) -> String {
+        SHA256.hash(data: Data(refreshToken.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
 

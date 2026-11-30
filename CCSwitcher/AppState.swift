@@ -120,6 +120,14 @@ final class AppState: ObservableObject {
     /// refresh token would hand Claude Code an already-dead grant.
     private var backupRefreshesInFlight: Set<UUID> = []
 
+    /// Fingerprints (`AccountBackup.fingerprint(ofRefreshToken:)`) of refresh
+    /// tokens the token endpoint has answered `invalid_grant` for. Such a token
+    /// stays dead, so a backup still carrying it is neither switched to nor
+    /// sent to the endpoint again. Memory only: after a relaunch the first
+    /// rejection records it again, and `loginEndsAt` covers the usual case
+    /// (a login that simply ran out) without any request.
+    private var deadRefreshTokens: Set<String> = []
+
     // MARK: - Auto-switch
 
     /// Whether proactive auto-switch is on (written by SettingsView via @AppStorage).
@@ -798,12 +806,24 @@ final class AppState: ObservableObject {
             // login stores an intact envelope around two empty secrets, and it
             // reads as present everywhere else in the app. Writing it would
             // trade a working session for a dead one.
-            guard backup.hasUsableCredentials else {
+            //
+            // Likewise a backup whose login has ended: `claude auth status`
+            // would still report the switch as verified (it reads only local
+            // state), and the CLI would then fail its refresh, clear the login
+            // and sign the session out.
+            switch backup.switchBlocker(deadRefreshTokens: deadRefreshTokens) {
+            case .noSecret:
                 log.error("[switchTo] ABORT: backup for target account carries no OAuth secret")
                 errorMessage = String(localized: "The stored credentials for \(account.email) are empty. Use re-authenticate to sign in again.", bundle: L10n.bundle)
                 return
+            case .loginEnded, .refreshRejected:
+                log.error("[switchTo] ABORT: the target's sign-in has ended (\(backup.loginEndsAt.map { "refresh token expired at \($0)" } ?? "refresh token already rejected")); re-authentication needed")
+                errorMessage = String(localized: "The sign-in for \(account.email) has expired. Use re-authenticate to sign in again.", bundle: L10n.bundle)
+                markSignInExpired(account)
+                return
+            case nil:
+                targetBackup = backup
             }
-            targetBackup = backup
         case .missing:
             log.error("[switchTo] ABORT: no backup for target account")
             errorMessage = String(localized: "No stored credentials for \(account.email). Use re-authenticate to fix.", bundle: L10n.bundle)
@@ -863,9 +883,10 @@ final class AppState: ObservableObject {
     /// switch verification, or silently swap in a dead session).
     private func isSwitchable(_ account: Account) -> Bool {
         guard let backup = keychain.getAccountBackup(forAccountId: account.id.uuidString) else { return false }
-        // An emptied backup would fail the switch the same way an expired one
-        // does, and auto-switch has no user in front of it to read the error.
-        guard backup.hasUsableCredentials else { return false }
+        // An emptied backup, or one whose login has ended, would fail the switch
+        // the same way an expired one does, and auto-switch has no user in
+        // front of it to read the error.
+        guard backup.switchBlocker(deadRefreshTokens: deadRefreshTokens) == nil else { return false }
         if let error = accountUsageErrors[account.id], error.isExpired { return false }
         return true
     }
@@ -1003,9 +1024,7 @@ final class AppState: ObservableObject {
                 guard let newToken = ClaudeService.extractAccessToken(from: refreshed) else { return nil }
                 return await usageRespectingParking(accessToken: newToken, account: account)
             case .grantRejected, .noBackup, .rotationLost:
-                accountUsage[account.id] = nil
-                accountUsageSampledAt[account.id] = nil
-                accountUsageErrors[account.id] = UsageErrorState(isExpired: true, isRateLimited: false, message: String(localized: "Session expired. Re-authenticate (↻) to fix.", bundle: L10n.bundle))
+                markSignInExpired(account)
                 return nil
             case .storeUnavailable, .deferred:
                 // Nothing spent, nothing lost; keep the stale sample and retry
@@ -1215,6 +1234,14 @@ final class AppState: ObservableObject {
         case rotationLost
     }
 
+    /// Show an account's card as signed out until it is re-authenticated:
+    /// drop its (now unrefreshable) usage sample and say what fixes it.
+    private func markSignInExpired(_ account: Account) {
+        accountUsage[account.id] = nil
+        accountUsageSampledAt[account.id] = nil
+        accountUsageErrors[account.id] = UsageErrorState(isExpired: true, isRateLimited: false, message: String(localized: "Session expired. Re-authenticate (↻) to fix.", bundle: L10n.bundle))
+    }
+
     /// Refresh a non-active account's stored credential in place via the OAuth
     /// token endpoint — no keychain swap, so no race with running Claude Code
     /// sessions.
@@ -1250,6 +1277,20 @@ final class AppState: ObservableObject {
             return .storeUnavailable
         }
 
+        // A login that has run out, or a refresh token the endpoint already
+        // rejected, cannot come back by asking again: answer locally instead
+        // of sending the dead token once per polling cycle.
+        switch backup.switchBlocker(deadRefreshTokens: deadRefreshTokens) {
+        case .loginEnded:
+            log.info("[refreshBackup] \(account.id)'s sign-in has ended (refresh token past its expiry); not sending it")
+            return .grantRejected
+        case .refreshRejected:
+            log.info("[refreshBackup] \(account.id)'s refresh token was already rejected; not sending it again")
+            return .grantRejected
+        case .noSecret, nil:
+            break
+        }
+
         // Prove the store is writable BEFORE spending the refresh token: the
         // endpoint can rotate it, and a rotation that cannot be persisted kills
         // the account (old token dead server-side, new one lost, manual re-login
@@ -1283,6 +1324,9 @@ final class AppState: ObservableObject {
 
         case .rejected:
             log.warning("[refreshBackup] Refresh grant rejected for \(account.id); the refresh token is dead")
+            if let refreshToken = backup.refreshToken {
+                deadRefreshTokens.insert(AccountBackup.fingerprint(ofRefreshToken: refreshToken))
+            }
             return .grantRejected
 
         case .transient:
@@ -1438,9 +1482,7 @@ final class AppState: ObservableObject {
                     // new backup — an honest dead end until the user acts.
                     // (.rotationLost is the loudest of the three; its log
                     // line already says exactly what was lost and why.)
-                    accountUsage[account.id] = nil
-                    accountUsageSampledAt[account.id] = nil
-                    accountUsageErrors[account.id] = UsageErrorState(isExpired: true, isRateLimited: false, message: String(localized: "Session expired. Re-authenticate (↻) to fix.", bundle: L10n.bundle))
+                    markSignInExpired(account)
                 case .storeUnavailable:
                     // Nothing was spent and nothing is lost; this heals by
                     // itself on a later cycle. Keep the stale sample.
@@ -1486,7 +1528,8 @@ final class AppState: ObservableObject {
             let backups = accountIds.map { id in
                 keychain.getAccountBackup(forAccountId: id).map { backup in
                     (email: (backup.oauthAccount["emailAddress"]?.value as? String) ?? "?",
-                     usable: backup.hasUsableCredentials)
+                     usable: backup.hasUsableCredentials,
+                     loginEndsAt: backup.loginEndsAt)
                 }
             }
             return (liveEmail, backups)
@@ -1519,7 +1562,13 @@ final class AppState: ObservableObject {
                 // that block intact, so checking it alone reports a backup that
                 // cannot log anyone in as healthy.
                 if backup.usable {
-                    log.info("[diagnose] Backup [\(account.email)]: OK (email=\(backup.email))")
+                    // Days left only; the exact timestamp adds nothing here.
+                    if let end = backup.loginEndsAt, end <= Date() {
+                        log.warning("[diagnose] Backup [\(account.email)]: SIGN-IN ENDED — the refresh token is past its expiry; switching to it is blocked until re-authenticated")
+                    } else {
+                        let ends = backup.loginEndsAt.map { "sign-in ends in \(Int(ceil($0.timeIntervalSinceNow / 86_400))) days" } ?? "sign-in end unknown"
+                        log.info("[diagnose] Backup [\(account.email)]: OK (email=\(backup.email), \(ends))")
+                    }
                 } else {
                     log.warning("[diagnose] Backup [\(account.email)]: EMPTY — metadata is intact but the token carries no OAuth secret; switch will fail until re-authenticated")
                 }
