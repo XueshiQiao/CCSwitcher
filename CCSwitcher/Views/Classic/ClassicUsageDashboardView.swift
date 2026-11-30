@@ -73,7 +73,7 @@ struct ClassicUsageDashboardView: View {
                             .font(.caption2)
                         Text(lastRefresh, style: .relative)
                     }
-                    .font(.caption)
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.textSecondary)
                     .padding(.horizontal, 16)
                 }
