@@ -23,7 +23,9 @@ final class AppState: ObservableObject {
     @Published var recentActivity: [DailyActivity] = []
     @Published var activeSessions: [SessionInfo] = []
     @Published var isLoading = false
-    @Published var isLoggingIn = false
+    @Published var isLoggingIn = false {
+        didSet { credentialEpoch += 1 }
+    }
     /// True from the start of a login flow until its task returns. Cancel
     /// clears isLoggingIn at once for the UI, but the cancelled task still
     /// unwinds afterwards; nothing else may start a login or touch credentials
@@ -102,7 +104,21 @@ final class AppState: ObservableObject {
     /// responsive, so without this a second switch — a user click during an
     /// auto-switch verification, or vice versa — could interleave keychain and
     /// ~/.claude.json writes with the first.
-    private var isSwitching = false
+    private var isSwitching = false {
+        didSet { CredentialWriteGate.isBusy = isSwitching }
+    }
+
+    /// Bumped whenever a switch or login starts and ends. A refresh that
+    /// began under an older value read the CLI's auth status from before
+    /// (or during) that change, and must not apply it: doing so put the
+    /// previous account back on screen right after a switch.
+    private var credentialEpoch = 0
+
+    /// Accounts whose stored credential is being refreshed via the OAuth
+    /// endpoint right now. A switch to one of them waits for it: writing the
+    /// pre-refresh copy into the keychain while the refresh rotates its
+    /// refresh token would hand Claude Code an already-dead grant.
+    private var backupRefreshesInFlight: Set<UUID> = []
 
     // MARK: - Auto-switch
 
@@ -164,8 +180,18 @@ final class AppState: ObservableObject {
     /// on samples a concurrent refresh is rewriting.
     func refresh() async {
         guard await refreshData() else { return }
+        if rerunRefresh {
+            // A switch or login landed mid-cycle (its own refresh was turned
+            // away by the re-entrancy guard), so this cycle's readings
+            // predate it. Take a fresh one instead of acting on them.
+            rerunRefresh = false
+            await refresh()
+            return
+        }
         await evaluateAutoSwitch()
     }
+
+    private var rerunRefresh = false
 
     /// Returns true only when a full refresh actually ran.
     private func refreshData() async -> Bool {
@@ -179,6 +205,7 @@ final class AppState: ObservableObject {
         }
         isRefreshing = true
         defer { isRefreshing = false }
+        let epoch = credentialEpoch
         lastCycleStart = Date()
         isLoading = true
         errorMessage = nil
@@ -190,7 +217,11 @@ final class AppState: ObservableObject {
         if claudeAvailable {
             do {
                 let status = try await claudeService.getAuthStatus()
-                updateActiveAccount(from: status)
+                if epoch == credentialEpoch {
+                    updateActiveAccount(from: status)
+                } else {
+                    log.info("[refresh] Accounts changed while reading auth status; not applying the stale reading")
+                }
             } catch {
                 log.error("[refresh] getAuthStatus failed: \(error.localizedDescription)")
                 errorMessage = error.localizedDescription
@@ -239,6 +270,7 @@ final class AppState: ObservableObject {
 
         updateWidgetData()
         isLoading = false
+        rerunRefresh = epoch != credentialEpoch
         return true
     }
 
@@ -666,6 +698,32 @@ final class AppState: ObservableObject {
     }
 
     func removeAccount(_ account: Account) {
+        // Removing the account the CLI is signed in to must move the CLI too.
+        // Switch first, while `account` is still the active one: setting the
+        // next account active in the model beforehand made `switchTo` see
+        // "already active" and return without touching the credentials,
+        // leaving Claude Code on the removed account.
+        if account.isActive, let next = accounts.first(where: { $0.id != account.id }) {
+            log.info("[removeAccount] Removing the active account; switching to \(next.id) first")
+            Task {
+                await switchTo(next)
+                // Still active means the switch did not happen (it failed and
+                // rolled back, or another switch or a login was in the way).
+                // Dropping the account now would delete its stored credential
+                // while the CLI is still signed in to it; keep it, with the
+                // switch's error on screen, so removing can be tried again.
+                guard activeAccount?.id != account.id else {
+                    log.warning("[removeAccount] Could not switch away from \(account.id); not removing it")
+                    return
+                }
+                dropAccount(account)
+            }
+            return
+        }
+        dropAccount(account)
+    }
+
+    private func dropAccount(_ account: Account) {
         log.info("[removeAccount] Removing account \(account.id)")
         keychain.removeAccountBackup(forAccountId: account.id.uuidString)
         credentialAnchor.forget(accountId: account.id)
@@ -676,11 +734,14 @@ final class AppState: ObservableObject {
         accountUsageSampledAt[account.id] = nil
         accountUsageErrors[account.id] = nil
         usageRetryNotBefore[account.id] = nil
-        if account.isActive, let first = accounts.first {
-            accounts[accounts.startIndex].isActive = true
+        if activeAccount?.id == account.id {
+            // There was no other account to switch to. Keep the model
+            // consistent; the CLI itself stays signed in as it was.
+            if !accounts.isEmpty {
+                accounts[accounts.startIndex].isActive = true
+            }
             activeAccount = accounts.first
-            log.info("[removeAccount] Removed active account, switching to first remaining")
-            Task { await switchTo(first) }
+            log.info("[removeAccount] Removed the active account without switching the CLI")
         }
         saveAccounts()
         log.info("[removeAccount] Done. Remaining accounts: \(self.accounts.count)")
@@ -702,7 +763,26 @@ final class AppState: ObservableObject {
             return
         }
         isSwitching = true
-        defer { isSwitching = false }
+        credentialEpoch += 1
+        defer {
+            isSwitching = false
+            credentialEpoch += 1
+        }
+
+        // An OAuth refresh of the target's stored credential may be mid-flight
+        // (started before this switch). Reading the backup now would write
+        // its pre-rotation copy into the keychain; wait for the result.
+        // `isSwitching` keeps new refreshes from starting meanwhile.
+        var waits = 0
+        while backupRefreshesInFlight.contains(account.id), waits < 100 {
+            try? await Task.sleep(for: .milliseconds(100))
+            waits += 1
+        }
+        guard !backupRefreshesInFlight.contains(account.id) else {
+            log.error("[switchTo] ABORT: the target's stored credential is still being refreshed")
+            errorMessage = String(localized: "Credential storage is temporarily unavailable. Try again shortly.", bundle: L10n.bundle)
+            return
+        }
 
         // Pre-switch: resolve the target's backup ONCE and hand it down.
         // "The store is briefly unreadable" and "no backup exists" are
@@ -909,6 +989,15 @@ final class AppState: ObservableObject {
             // grant (or a lost rotation) to a plain nil here would leave the
             // account looking healthy — stale usage still shown, still eligible
             // for auto-switch — until a later polling pass happened to notice.
+            //
+            // `account` was captured before the request went out. If it has
+            // become the active account since (a manual switch), its stored
+            // credential is the one the keychain now uses; rotating it here
+            // would kill the live refresh token.
+            guard !loginBusy, accounts.first(where: { $0.id == account.id })?.isActive == false else {
+                log.info("[fetchUsageNow] Accounts changed while reading \(account.id)'s usage; no reading available")
+                return nil
+            }
             switch await refreshBackupInPlace(for: account) {
             case .refreshed(let refreshed):
                 guard let newToken = ClaudeService.extractAccessToken(from: refreshed) else { return nil }
@@ -918,7 +1007,7 @@ final class AppState: ObservableObject {
                 accountUsageSampledAt[account.id] = nil
                 accountUsageErrors[account.id] = UsageErrorState(isExpired: true, isRateLimited: false, message: String(localized: "Session expired. Re-authenticate (↻) to fix.", bundle: L10n.bundle))
                 return nil
-            case .storeUnavailable:
+            case .storeUnavailable, .deferred:
                 // Nothing spent, nothing lost; keep the stale sample and retry
                 // on a later cycle.
                 return nil
@@ -1113,6 +1202,10 @@ final class AppState: ObservableObject {
         /// The store cannot be read or written right now. Nothing was spent;
         /// heals by itself on a later cycle.
         case storeUnavailable
+        /// Not attempted: a switch, or another refresh of this same account,
+        /// is in progress. Nothing was spent and nothing is wrong; the next
+        /// cycle tries again.
+        case deferred
         /// Worst case: the rotation succeeded but the result could not be
         /// persisted even after a retry. The old refresh token is spent and the
         /// new credential is gone — only re-authentication brings this account
@@ -1127,6 +1220,23 @@ final class AppState: ObservableObject {
     /// sessions.
     private func refreshBackupInPlace(for account: Account) async -> BackupRefreshOutcome {
         let accountId = account.id.uuidString
+
+        // A switch in flight may already have read this backup and be about
+        // to write it into the keychain; rotating it now would make that copy
+        // dead on arrival. Nothing is spent by waiting for the next cycle.
+        guard !isSwitching else {
+            log.info("[refreshBackup] A switch is in progress; leaving \(account.id) for the next cycle")
+            return .deferred
+        }
+        // Two refreshes of one account would spend the same refresh token;
+        // the endpoint accepts the first and rejects the second, which then
+        // reports a healthy account as expired.
+        guard !backupRefreshesInFlight.contains(account.id) else {
+            log.info("[refreshBackup] \(account.id) is already being refreshed; leaving it for the next cycle")
+            return .deferred
+        }
+        backupRefreshesInFlight.insert(account.id)
+        defer { backupRefreshesInFlight.remove(account.id) }
 
         let backup: AccountBackup
         switch keychain.lookupAccountBackup(forAccountId: accountId) {
@@ -1154,6 +1264,12 @@ final class AppState: ObservableObject {
 
         switch await claudeService.refreshOAuthCredentials(backup.token) {
         case .success(let refreshed):
+            // The account may have been removed while the request was out;
+            // saving now would put its credential back in the store.
+            guard accounts.contains(where: { $0.id == account.id }) else {
+                log.info("[refreshBackup] \(account.id) was removed during its refresh; discarding the result")
+                return .deferred
+            }
             if keychain.saveAccountBackup(token: refreshed, oauthAccount: backup.oauthAccount, forAccountId: accountId) {
                 return .refreshed(refreshed)
             }
@@ -1202,7 +1318,6 @@ final class AppState: ObservableObject {
         // it for whoever the identity block currently names is what put one
         // account's percentages on the other's card for hours.
         let liveCredentialOwnerId = await liveCredentialOwnerReadingOffMain().credentialAccountId
-        let keychain = self.keychain
 
         var isFirstRequest = true
         for account in targets {
@@ -1212,112 +1327,135 @@ final class AppState: ObservableObject {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
             isFirstRequest = false
+            await fetchUsage(for: account, liveCredentialOwnerId: liveCredentialOwnerId)
+        }
+    }
 
-            let tokenJSON: String?
+    /// Take one usage reading for an account and file it on its card: the
+    /// sample, or the error state the card shows instead.
+    private func fetchUsage(for account: Account, liveCredentialOwnerId: UUID?) async {
+        let keychain = self.keychain
+        let tokenJSON: String?
+        if account.isActive {
+            guard liveCredentialOwnerId == account.id else {
+                log.warning("[fetchUsage] Live credential is not confirmed to be \(account.email)'s; taking no reading rather than filing someone else's")
+                accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "Can't tell which account the current sign-in belongs to. Switch accounts once to re-sync.", bundle: L10n.bundle))
+                return
+            }
+            tokenJSON = await Self.offMain { keychain.readClaudeToken() }
+        } else {
+            let accountId = account.id.uuidString
+            tokenJSON = await Self.offMain { keychain.getAccountBackup(forAccountId: accountId)?.token }
+        }
+        guard let tokenJSON, let accessToken = ClaudeService.extractAccessToken(from: tokenJSON) else {
+            log.warning("[fetchUsage] No token for \(account.email), skipping")
+            return
+        }
+        do {
+            let usage = try await fetchUsageWithRetry(accessToken: accessToken)
+            accountUsage[account.id] = usage
+            accountUsageSampledAt[account.id] = Date()
+            accountUsageErrors[account.id] = nil
+            log.info("[fetchUsage] \(account.email): session=\(usage.fiveHour?.utilization ?? -1)%, weekly=\(usage.sevenDay?.utilization ?? -1)%")
+        } catch ClaudeService.UsageError.forbidden {
+            // No active Pro/Max subscription on this account (e.g. the plan
+            // lapsed) - usage is meaningless until it recovers. Observed as:
+            // {"error":{"type":"permission_error","message":"OAuth
+            // authentication is currently not allowed for this organization."}}
+            log.warning("[fetchUsage] \(account.email) forbidden (no active subscription?)")
+            accountUsage[account.id] = nil
+            accountUsageSampledAt[account.id] = nil
+            accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "No active subscription on this account (OAuth not allowed).", bundle: L10n.bundle))
+        } catch ClaudeService.UsageError.rateLimited(let retryAfter) {
+            // Rate-limited: park the account until the server-given deadline
+            // and keep the last known sample - a stale percentage carrying
+            // its "Updated Xm ago" label beats an error banner. The sample
+            // timestamp is deliberately NOT bumped, so the UI keeps telling
+            // the truth about how old the number is.
+            park(account, retryAfter: retryAfter)
+            if accountUsage[account.id] == nil {
+                accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: true, message: String(localized: "API Rate Limited. Try again later.", bundle: L10n.bundle))
+            }
+        } catch ClaudeService.UsageError.expired {
+            log.warning("[fetchUsage] Token expired for \(account.email)")
+            // `account` was captured before the request went out, and a switch
+            // may have run since. Recovering on the stale `isActive` would
+            // either read the new account's live credential as this one's, or
+            // rotate a stored credential the keychain is now using.
+            guard !isSwitching, !loginBusy,
+                  accounts.first(where: { $0.id == account.id })?.isActive == account.isActive else {
+                log.info("[fetchUsage] Accounts changed while reading \(account.id)'s usage; leaving it for the next cycle")
+                return
+            }
             if account.isActive {
-                guard liveCredentialOwnerId == account.id else {
-                    log.warning("[fetchUsage] Live credential is not confirmed to be \(account.email)'s; taking no reading rather than filing someone else's")
-                    accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "Can't tell which account the current sign-in belongs to. Switch accounts once to re-sync.", bundle: L10n.bundle))
-                    continue
-                }
-                tokenJSON = await Self.offMain { keychain.readClaudeToken() }
-            } else {
-                let accountId = account.id.uuidString
-                tokenJSON = await Self.offMain { keychain.getAccountBackup(forAccountId: accountId)?.token }
-            }
-            guard let tokenJSON, let accessToken = ClaudeService.extractAccessToken(from: tokenJSON) else {
-                log.warning("[fetchUsage] No token for \(account.email), skipping")
-                continue
-            }
-            do {
-                let usage = try await fetchUsageWithRetry(accessToken: accessToken)
-                accountUsage[account.id] = usage
-                accountUsageSampledAt[account.id] = Date()
-                accountUsageErrors[account.id] = nil
-                log.info("[fetchUsage] \(account.email): session=\(usage.fiveHour?.utilization ?? -1)%, weekly=\(usage.sevenDay?.utilization ?? -1)%")
-            } catch ClaudeService.UsageError.forbidden {
-                // No active Pro/Max subscription on this account (e.g. the plan
-                // lapsed) - usage is meaningless until it recovers. Observed as:
-                // {"error":{"type":"permission_error","message":"OAuth
-                // authentication is currently not allowed for this organization."}}
-                log.warning("[fetchUsage] \(account.email) forbidden (no active subscription?)")
-                accountUsage[account.id] = nil
-                accountUsageSampledAt[account.id] = nil
-                accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "No active subscription on this account (OAuth not allowed).", bundle: L10n.bundle))
-            } catch ClaudeService.UsageError.rateLimited(let retryAfter) {
-                // Rate-limited: park the account until the server-given deadline
-                // and keep the last known sample - a stale percentage carrying
-                // its "Updated Xm ago" label beats an error banner. The sample
-                // timestamp is deliberately NOT bumped, so the UI keeps telling
-                // the truth about how old the number is.
-                park(account, retryAfter: retryAfter)
-                if accountUsage[account.id] == nil {
-                    accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: true, message: String(localized: "API Rate Limited. Try again later.", bundle: L10n.bundle))
-                }
-            } catch ClaudeService.UsageError.expired {
-                log.warning("[fetchUsage] Token expired for \(account.email)")
-                if account.isActive {
-                    // Active account: delegated refresh via `claude auth status` is safe (no keychain swap)
-                    do {
-                        _ = try await claudeService.getAuthStatus()
-                        log.info("[fetchUsage] Delegated refresh completed for active account.")
-                        // Re-read refreshed token and retry. A refresh rotates the
-                        // credential in place without changing whose it is, so
-                        // re-anchor to the same account — otherwise the anchor
-                        // goes stale and the next cycle falls back to believing
-                        // the identity block again.
-                        if let refreshedJSON = await Self.offMain({ keychain.readClaudeToken() }),
-                           let refreshedToken = ClaudeService.extractAccessToken(from: refreshedJSON) {
-                            credentialAnchor.anchor(accountId: account.id, accessToken: refreshedToken)
-                            if let usage = await usageRespectingParking(accessToken: refreshedToken, account: account) {
-                                accountUsage[account.id] = usage
-                                accountUsageSampledAt[account.id] = Date()
-                                accountUsageErrors[account.id] = nil
-                                log.info("[fetchUsage] Recovered \(account.email) via delegated refresh.")
-                            }
-                        }
-                    } catch {
-                        log.error("[fetchUsage] Delegated refresh failed for active account: \(error.localizedDescription)")
-                        accountUsage[account.id] = nil
-                        accountUsageSampledAt[account.id] = nil
-                        accountUsageErrors[account.id] = UsageErrorState(isExpired: true, isRateLimited: false, message: String(localized: "Token expired. Switch to refresh.", bundle: L10n.bundle))
+                // Active account: delegated refresh via `claude auth status` is safe (no keychain swap)
+                do {
+                    _ = try await claudeService.getAuthStatus()
+                    guard !isSwitching, !loginBusy, activeAccount?.id == account.id else {
+                        log.info("[fetchUsage] Accounts changed during the delegated refresh; leaving \(account.id) for the next cycle")
+                        return
                     }
-                } else {
-                    // Non-active account: refresh the backup credential in place via
-                    // the OAuth token endpoint - no keychain swap, so no race with
-                    // running Claude Code sessions. Access tokens only live a few
-                    // hours, so without this every non-active account would sit in
-                    // a permanent "Token expired" state between switches.
-                    switch await refreshBackupInPlace(for: account) {
-                    case .refreshed(let refreshed):
-                        log.info("[fetchUsage] Silently refreshed backup for \(account.email); retrying usage")
-                        if let newToken = ClaudeService.extractAccessToken(from: refreshed),
-                           let usage = await usageRespectingParking(accessToken: newToken, account: account) {
+                    log.info("[fetchUsage] Delegated refresh completed for active account.")
+                    // Re-read refreshed token and retry. A refresh rotates the
+                    // credential in place without changing whose it is, so
+                    // re-anchor to the same account — otherwise the anchor
+                    // goes stale and the next cycle falls back to believing
+                    // the identity block again.
+                    if let refreshedJSON = await Self.offMain({ keychain.readClaudeToken() }),
+                       let refreshedToken = ClaudeService.extractAccessToken(from: refreshedJSON) {
+                        credentialAnchor.anchor(accountId: account.id, accessToken: refreshedToken)
+                        if let usage = await usageRespectingParking(accessToken: refreshedToken, account: account) {
                             accountUsage[account.id] = usage
                             accountUsageSampledAt[account.id] = Date()
                             accountUsageErrors[account.id] = nil
-                            log.info("[fetchUsage] \(account.email): session=\(usage.fiveHour?.utilization ?? -1)%, weekly=\(usage.sevenDay?.utilization ?? -1)%")
+                            log.info("[fetchUsage] Recovered \(account.email) via delegated refresh.")
                         }
-                    case .grantRejected, .noBackup, .rotationLost:
-                        // Only re-authentication mints a new refresh token or a
-                        // new backup — an honest dead end until the user acts.
-                        // (.rotationLost is the loudest of the three; its log
-                        // line already says exactly what was lost and why.)
-                        accountUsage[account.id] = nil
-                        accountUsageSampledAt[account.id] = nil
-                        accountUsageErrors[account.id] = UsageErrorState(isExpired: true, isRateLimited: false, message: String(localized: "Session expired. Re-authenticate (↻) to fix.", bundle: L10n.bundle))
-                    case .storeUnavailable:
-                        // Nothing was spent and nothing is lost; this heals by
-                        // itself on a later cycle. Keep the stale sample.
-                        accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "Could not save the refreshed sign-in; will retry automatically.", bundle: L10n.bundle))
                     }
+                } catch {
+                    log.error("[fetchUsage] Delegated refresh failed for active account: \(error.localizedDescription)")
+                    accountUsage[account.id] = nil
+                    accountUsageSampledAt[account.id] = nil
+                    accountUsageErrors[account.id] = UsageErrorState(isExpired: true, isRateLimited: false, message: String(localized: "Token expired. Switch to refresh.", bundle: L10n.bundle))
                 }
-            } catch {
-                log.error("[fetchUsage] Failed to get usage for \(account.email): \(error.localizedDescription)")
-                accountUsage[account.id] = nil
-                accountUsageSampledAt[account.id] = nil
-                accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "Could not fetch usage: \(error.localizedDescription)", bundle: L10n.bundle))
+            } else {
+                // Non-active account: refresh the backup credential in place via
+                // the OAuth token endpoint - no keychain swap, so no race with
+                // running Claude Code sessions. Access tokens only live a few
+                // hours, so without this every non-active account would sit in
+                // a permanent "Token expired" state between switches.
+                switch await refreshBackupInPlace(for: account) {
+                case .refreshed(let refreshed):
+                    log.info("[fetchUsage] Silently refreshed backup for \(account.email); retrying usage")
+                    if let newToken = ClaudeService.extractAccessToken(from: refreshed),
+                       let usage = await usageRespectingParking(accessToken: newToken, account: account) {
+                        accountUsage[account.id] = usage
+                        accountUsageSampledAt[account.id] = Date()
+                        accountUsageErrors[account.id] = nil
+                        log.info("[fetchUsage] \(account.email): session=\(usage.fiveHour?.utilization ?? -1)%, weekly=\(usage.sevenDay?.utilization ?? -1)%")
+                    }
+                case .grantRejected, .noBackup, .rotationLost:
+                    // Only re-authentication mints a new refresh token or a
+                    // new backup — an honest dead end until the user acts.
+                    // (.rotationLost is the loudest of the three; its log
+                    // line already says exactly what was lost and why.)
+                    accountUsage[account.id] = nil
+                    accountUsageSampledAt[account.id] = nil
+                    accountUsageErrors[account.id] = UsageErrorState(isExpired: true, isRateLimited: false, message: String(localized: "Session expired. Re-authenticate (↻) to fix.", bundle: L10n.bundle))
+                case .storeUnavailable:
+                    // Nothing was spent and nothing is lost; this heals by
+                    // itself on a later cycle. Keep the stale sample.
+                    accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "Could not save the refreshed sign-in; will retry automatically.", bundle: L10n.bundle))
+                case .deferred:
+                    // Nothing went wrong, so there is nothing to tell the
+                    // user. Keep the stale sample.
+                    break
+                }
             }
+        } catch {
+            log.error("[fetchUsage] Failed to get usage for \(account.email): \(error.localizedDescription)")
+            accountUsage[account.id] = nil
+            accountUsageSampledAt[account.id] = nil
+            accountUsageErrors[account.id] = UsageErrorState(isExpired: false, isRateLimited: false, message: String(localized: "Could not fetch usage: \(error.localizedDescription)", bundle: L10n.bundle))
         }
     }
 

@@ -267,7 +267,7 @@ struct ClassicMainMenuView: View {
             Button {
                 Task { await appState.refresh() }
             } label: {
-                Image(systemName: "arrow.clockwise")
+                SpinningRefreshIcon(spinning: appState.isLoading)
                     .font(.caption)
             }
             .buttonStyle(.plain)
@@ -302,5 +302,71 @@ struct ClassicMainMenuView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+    }
+}
+
+/// The refresh arrow: turns for as long as a refresh runs, then eases round
+/// to upright instead of snapping back. Stays still under Reduce Motion.
+private struct SpinningRefreshIcon: View {
+    let spinning: Bool
+
+    private enum Phase {
+        case rest
+        case spinning(since: Date)
+        /// Finishing the turn from the angle the spin reached.
+        case settling(from: Double, since: Date, duration: Double)
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var phase = Phase.rest
+
+    private static let degreesPerSecond: Double = 360
+
+    var body: some View {
+        TimelineView(.animation(paused: isAtRest || reduceMotion)) { context in
+            Image(systemName: "arrow.clockwise")
+                .rotationEffect(.degrees(reduceMotion ? 0 : angle(at: context.date)))
+        }
+        .onAppear { if spinning { start() } }
+        .onChange(of: spinning) { _, spinning in
+            if spinning { start() } else { stop() }
+        }
+    }
+
+    private var isAtRest: Bool {
+        if case .rest = phase { return true }
+        return false
+    }
+
+    private func angle(at date: Date) -> Double {
+        switch phase {
+        case .rest:
+            return 0
+        case .spinning(let since):
+            return (date.timeIntervalSince(since) * Self.degreesPerSecond).truncatingRemainder(dividingBy: 360)
+        case .settling(let from, let since, let duration):
+            let progress = min(max(date.timeIntervalSince(since) / duration, 0), 1)
+            return from + (360 - from) * (1 - (1 - progress) * (1 - progress))
+        }
+    }
+
+    private func start() {
+        if case .spinning = phase { return }
+        // Carry on from wherever a settle in progress has got to.
+        let now = Date()
+        let current = angle(at: now).truncatingRemainder(dividingBy: 360)
+        phase = .spinning(since: now.addingTimeInterval(-current / Self.degreesPerSecond))
+    }
+
+    private func stop() {
+        guard case .spinning = phase else { return }
+        let now = Date()
+        let reached = angle(at: now)
+        let duration = max(0.15, (360 - reached) / Self.degreesPerSecond * 1.2)
+        phase = .settling(from: reached, since: now, duration: duration)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
+            // Only this settle may end itself; a newer spin or settle stays.
+            if case .settling(_, let since, _) = phase, since == now { phase = .rest }
+        }
     }
 }

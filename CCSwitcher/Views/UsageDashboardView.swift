@@ -273,19 +273,18 @@ struct UsageDashboardView: View {
         )
     }
 
-    /// Accounts are polled round-robin (active + one other per cycle), so a
-    /// card's numbers can be several cycles old — say so instead of letting a
-    /// stale percentage render exactly like a live one. Hidden while the sample
-    /// is fresh (< 90s); the relative text then counts up by itself.
+    /// When this card's numbers were read. Accounts are polled round-robin
+    /// (active + one other per cycle), so they can be several cycles old; the
+    /// relative text counts up by itself.
     @ViewBuilder
     private func sampleAgeLabel(_ account: Account) -> some View {
-        if let sampledAt = appState.accountUsageSampledAt[account.id],
-           Date().timeIntervalSince(sampledAt) >= 90 {
+        if let sampledAt = appState.accountUsageSampledAt[account.id] {
             HStack(spacing: 3) {
                 Image(systemName: "clock")
                     .font(.caption2)
                 Text("Updated \(Text(sampledAt, style: .relative)) ago")
-                    .font(.caption2)
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
             }
             .foregroundStyle(Theme.dim)
         }

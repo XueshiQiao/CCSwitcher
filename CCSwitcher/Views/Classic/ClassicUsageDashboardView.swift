@@ -69,11 +69,11 @@ struct ClassicUsageDashboardView: View {
                 if let lastRefresh = appState.lastUsageRefresh {
                     HStack(spacing: 4) {
                         Spacer()
-                        Image(systemName: "arrow.clockwise")
+                        Image(systemName: "clock")
                             .font(.caption2)
                         Text(lastRefresh, style: .relative)
                     }
-                    .font(.caption)
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.textSecondary)
                     .padding(.horizontal, 16)
                 }
@@ -234,17 +234,18 @@ struct ClassicUsageDashboardView: View {
         .sectionPadding()
     }
 
-    /// Accounts are polled round-robin, so a card's numbers can be several
-    /// cycles old. Say so once the sample is 90 s old.
+    /// When this card's numbers were read. Accounts are polled round-robin
+    /// (active + one other per cycle), so they can be several cycles old; the
+    /// relative text counts up by itself.
     @ViewBuilder
     private func sampleAgeLabel(_ account: Account) -> some View {
-        if let sampledAt = appState.accountUsageSampledAt[account.id],
-           Date().timeIntervalSince(sampledAt) >= 90 {
+        if let sampledAt = appState.accountUsageSampledAt[account.id] {
             HStack(spacing: 3) {
                 Image(systemName: "clock")
                     .font(.caption2)
                 Text("Updated \(Text(sampledAt, style: .relative)) ago")
-                    .font(.caption2)
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
             }
             .foregroundStyle(.textSecondary)
         }
