@@ -22,16 +22,14 @@ struct MenuBarStripView: View {
     // view). StatusItemController rebuilds this view on every change instead.
     let appState: AppState
     let config: MenuBarConfig
+    /// Set by StatusItemController on every rebuild (state change or its
+    /// once-a-minute timer). It is what makes the module views re-render:
+    /// `appState` and `config` are unchanged references between rebuilds.
+    let tick: Date
     let onWidth: (CGFloat) -> Void
     @AppStorage("showFullEmail") private var showFullEmail = false
 
-    @State private var tick = Date()
-    @State private var iconFilled = false
-    // Keeps the reset countdowns and pace markers current. State changes no
-    // longer depend on it (StatusItemController rebuilds the view on each
-    // one), and the countdowns are minute-granular, so once a minute is
-    // enough; the tolerance lets the system coalesce the wake-up.
-    private let tickTimer = Timer.publish(every: 60, tolerance: 5, on: .main, in: .common).autoconnect()
+    private var iconFilled: Bool { DoubleUsagePromo.isActive(at: tick) }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -61,10 +59,5 @@ struct MenuBarStripView: View {
         .onPreferenceChange(StripWidthKey.self) { width in
             if width > 0 { onWidth(width) }
         }
-        .onReceive(tickTimer) { date in
-            tick = date
-            iconFilled = DoubleUsagePromo.isActive(at: date)
-        }
-        .onAppear { iconFilled = DoubleUsagePromo.isActive(at: Date()) }
     }
 }
