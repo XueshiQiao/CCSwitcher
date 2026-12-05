@@ -8,9 +8,11 @@ struct MenuBarModuleView: View {
     let appState: AppState
     let config: MenuBarConfig
     let showFullEmail: Bool
-    /// Tick value that recomputes reset countdowns once a minute.
-    /// Passed in (and ignored by non-countdown modules) so the parent timer
-    /// can drive view updates without each module owning a timer.
+    /// A fresh value on every strip rebuild (each state change, plus
+    /// StatusItemController's once-a-minute timer). Every module needs it,
+    /// not just the countdowns: `appState` and `config` are the same object
+    /// references between rebuilds, so without a changed `tick` SwiftUI
+    /// would skip this view and keep showing the data from its first render.
     let tick: Date
 
     // Fixed row geometry so every module shares the same baseline grid: the
