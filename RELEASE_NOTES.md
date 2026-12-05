@@ -1,3 +1,13 @@
+### The menu bar shows new numbers right away
+
+The numbers in the menu bar now change as soon as CCSwitcher reads new usage or cost data. Before, they could stay on old values. With the auto-refresh interval set to 1 minute or less, they stopped changing altogether, and after a relaunch they could stay empty (dashes and empty bars). With the default interval of 5 minutes, they changed about a minute late ([#61](https://github.com/XueshiQiao/CCSwitcher/issues/61)).
+
+### Thanks
+
+- **[@oamtg](https://github.com/oamtg)** — reported this problem, found its cause and fixed it ([#61](https://github.com/XueshiQiao/CCSwitcher/issues/61), [#62](https://github.com/XueshiQiao/CCSwitcher/pull/62)).
+
+#### Included from v2.3.0
+
 ### No more switching to an account whose sign-in has ended
 
 A Claude sign-in only lasts for a limited time. After that, Claude Code cannot renew it, and the only way back is to sign in again. CCSwitcher used to switch to such an account anyway: it reported that the switch had worked, then Claude Code failed to renew the sign-in and signed itself out.
@@ -27,17 +37,17 @@ CCSwitcher also no longer asks Anthropic again and again to renew a sign-in that
 - **[@ANGELBERRIOS23](https://github.com/ANGELBERRIOS23)** — safer account switches ([#46](https://github.com/XueshiQiao/CCSwitcher/pull/46)).
 - **[@nakamuraos](https://github.com/nakamuraos)** — for the careful investigation that found why a switch could sign Claude Code out ([#57](https://github.com/XueshiQiao/CCSwitcher/issues/57)).
 
-#### Included from v2.2.0
-
-### A More Apps tab in Settings
-
-Settings has a new **More Apps** tab that lists the other apps by the same author. Click **Get** and CCSwitcher downloads the app, checks that it is signed by the same developer, puts it in your Applications folder and opens it. Each row also has a button that leads to the app's source on GitHub or to its App Store page.
-
-**More Apps by Author** in the menu bar icon's right-click menu and the link on the About tab now open this tab instead of the website.
-
-To show the list, the tab fetches one small file from GitHub (or its jsDelivr mirror) when you open it. What CCSwitcher reports about itself has not changed: only launch counts.
-
 ---
+
+### 菜单栏上的数字会马上更新
+
+现在 CCSwitcher 一读到新的用量或花费数据，菜单栏上的数字就会跟着变。以前这些数字可能一直停在旧值上：自动刷新间隔设成 1 分钟或更短时，数字完全不再变化，重新打开 app 后还可能一直是空的（横线和空的进度条）；用默认的 5 分钟间隔时，数字大约要晚一分钟才变（[#61](https://github.com/XueshiQiao/CCSwitcher/issues/61)）。
+
+### 致谢
+
+- **[@oamtg](https://github.com/oamtg)** —— 报告了这个问题，找到了原因并修好了它（[#61](https://github.com/XueshiQiao/CCSwitcher/issues/61)、[#62](https://github.com/XueshiQiao/CCSwitcher/pull/62)）。
+
+#### 包含 v2.3.0 的更新
 
 ### 不会再切换到登录已经到期的账号
 
@@ -68,16 +78,6 @@ Claude 的一次登录只在一段时间内有效。过了这个时间，Claude 
 - **[@ANGELBERRIOS23](https://github.com/ANGELBERRIOS23)** —— 让切换账号更安全（[#46](https://github.com/XueshiQiao/CCSwitcher/pull/46)）。
 - **[@nakamuraos](https://github.com/nakamuraos)** —— 仔细排查，找到了切换账号会让 Claude Code 退出登录的原因（[#57](https://github.com/XueshiQiao/CCSwitcher/issues/57)）。
 
-#### 包含 v2.2.0 的更新
-
-### 「设置」里新增「更多应用」标签页
-
-「设置」里新增了「更多应用」标签页，列出同一位作者做的其他应用。点「获取」，CCSwitcher 会下载这个应用、确认它由同一位开发者签名、把它放进「应用程序」文件夹并打开。每一行还有一个按钮，可以打开这个应用在 GitHub 上的源码或它的 App Store 页面。
-
-菜单栏图标右键菜单里的「作者的更多应用」和「关于」标签页里的链接，现在都会打开这个标签页，不再跳转到网站。
-
-为了显示这份列表，打开这个标签页时会从 GitHub（或它的 jsDelivr 镜像）取一个很小的文件。CCSwitcher 上报的内容没有变化：仍然只有启动次数。
-
 ---
 
-**Full Changelog**: https://github.com/XueshiQiao/CCSwitcher/compare/v2.2.0...v2.3.0
+**Full Changelog**: https://github.com/XueshiQiao/CCSwitcher/compare/v2.3.0...v2.3.1
